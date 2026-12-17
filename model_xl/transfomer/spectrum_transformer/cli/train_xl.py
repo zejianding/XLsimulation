@@ -1,4 +1,4 @@
-"""Train the six-channel XL Spectrum Transformer or smoke-test one real batch."""
+"""Train the XL Spectrum Transformer or smoke-test one real batch."""
 
 import argparse
 import io
@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from spectrum_transformer.config import (
-    CHANNEL_NAMES, DEFAULT_D_MODEL, DEFAULT_DROPOUT, DEFAULT_EPOCHS, DEFAULT_FF_DIM, DEFAULT_LR,
+    DEFAULT_D_MODEL, DEFAULT_DROPOUT, DEFAULT_EPOCHS, DEFAULT_FF_DIM, DEFAULT_LR,
     DEFAULT_N_HEADS, DEFAULT_N_LAYERS, DEFAULT_SEED, DEFAULT_SEQUENCE_CONTEXT_DIM, DEFAULT_WEIGHT_DECAY,
 )
 from spectrum_transformer.data.xl_dataset import CLEAVAGE_SCALAR_FEATURE_NAMES, XLSpectrumDataset
@@ -36,15 +36,20 @@ from spectrum_transformer.training.xl_losses import (
 )
 from spectrum_transformer.training.xl_peak_evaluation import evaluate_xl_peak_selection
 from spectrum_transformer.warnings import configure_v20_warning_filters
-from token_table import CHARGE_TOKENS, MAIN_TOKEN_IDS, RESIDUE_EVENT_TOKEN_IDS, SATELLITE_TOKEN_IDS
+from token_table import MAIN_TOKEN_IDS, RESIDUE_EVENT_TOKEN_IDS, SATELLITE_TOKEN_IDS, build_charge_tokens
 
 
 DEFAULT_DATASET = Path(__file__).resolve().parents[3] / "dataset" / "xl_spectrum_training_data"
-MODEL_CONFIG = {
-    "d_model": DEFAULT_D_MODEL, "n_heads": DEFAULT_N_HEADS, "n_layers": DEFAULT_N_LAYERS,
-    "ff_dim": DEFAULT_FF_DIM, "dropout": DEFAULT_DROPOUT, "sequence_context_dim": DEFAULT_SEQUENCE_CONTEXT_DIM,
-    "in_channels": len(CHANNEL_NAMES), "out_channels": len(CHANNEL_NAMES), "aux_dim": 3,
-}
+
+
+def _model_config(dataset):
+    channels = len(dataset.channel_names)
+    return {
+        "d_model": DEFAULT_D_MODEL, "n_heads": DEFAULT_N_HEADS, "n_layers": DEFAULT_N_LAYERS,
+        "ff_dim": DEFAULT_FF_DIM, "dropout": DEFAULT_DROPOUT,
+        "sequence_context_dim": DEFAULT_SEQUENCE_CONTEXT_DIM,
+        "in_channels": channels, "out_channels": channels, "aux_dim": 3,
+    }
 
 
 def _loader(dataset, args, device, *, shuffle=False, indices=None):
@@ -102,7 +107,7 @@ def _checkpoint(model, optimizer, dataset, args, epoch, metrics):
         }
     return {
         "model_type": "xl_spectrum_transformer",
-        "model_config": MODEL_CONFIG,
+        "model_config": _model_config(dataset),
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "epoch": epoch,
@@ -110,10 +115,12 @@ def _checkpoint(model, optimizer, dataset, args, epoch, metrics):
         "selection": selection,
         "data_schema_version": dataset.schema_version,
         "data_metadata": dataset.metadata,
-        "channel_names": CHANNEL_NAMES,
+        "channel_names": dataset.channel_names,
         "cleavage_scalar_feature_names": CLEAVAGE_SCALAR_FEATURE_NAMES,
         "chain_order": "bare_sequence,modifications,link_site",
-        "token_offsets_by_fragment_charge": CHARGE_TOKENS,
+        "token_offsets_by_fragment_charge": build_charge_tokens(
+            max_charge=max(int(name[1:-1]) for name in dataset.channel_names)
+        ),
         "token_families": {"main": MAIN_TOKEN_IDS, "satellite": SATELLITE_TOKEN_IDS,
                            "residue_event": RESIDUE_EVENT_TOKEN_IDS},
         "loss": loss_config,
@@ -392,7 +399,7 @@ def _train_steps(model, optimizer, train_data, args, device):
 
         log("config", lr=args.lr, max_steps=args.max_steps, seed=args.seed, batch_size=args.batch_size,
             num_workers=args.num_workers, weight_decay=args.weight_decay, optimizer="AdamW",
-            device=str(device), dataset_dir=str(args.dataset_dir.resolve()), model_config=MODEL_CONFIG,
+            device=str(device), dataset_dir=str(args.dataset_dir.resolve()), model_config=_model_config(train_data),
             loss_weights=XL_LOSS_WEIGHTS, empty_peak_weight=args.empty_peak_weight,
             peak_ranking_weight=args.peak_ranking_weight,
             peak_presence=getattr(args, "peak_presence", False),
@@ -602,7 +609,7 @@ def main():
     dataset = XLSpectrumDataset(args.dataset_dir, "train")
     if len(dataset) == 0:
         raise ValueError("The XL training split is empty")
-    model = XLSpectrumTransformer(**MODEL_CONFIG).to(device)
+    model = XLSpectrumTransformer(**_model_config(dataset)).to(device)
     optimizer = AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     if args.smoke:
         _smoke(model, optimizer, dataset, args, device)

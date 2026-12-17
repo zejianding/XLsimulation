@@ -392,6 +392,20 @@ class CMS2Tests(unittest.TestCase):
             torch.testing.assert_close(pred[:, :, :CMS2_INTACT_ROW], predict_xl_batch(base, base_batch)["prediction"])
             self.assertFalse(pred[:, :, CMS2_INTACT_ROW].any())
 
+    def test_prediction_only_is_opt_in_and_eval_only(self):
+        batch = self.dataset.collate_fn([self.dataset[0]])
+        model = XLSpectrumTransformer(d_model=16, n_heads=2, n_layers=2, ff_dim=32, dropout=0)
+        with torch.inference_mode():
+            reference = predict_xl_batch(model.eval(), batch)
+            self.assertIn("main_anchor_prob", reference)
+            model.search_prediction_only = True
+            fast = predict_xl_batch(model, batch)
+            self.assertEqual(set(fast), {"prediction"})
+            torch.testing.assert_close(fast["prediction"], reference["prediction"])
+        output = predict_xl_batch(model.train(), batch)
+        output["main_anchor_logits"].sum().backward()
+        self.assertIsNotNone(model.main_anchor_head[-1].weight.grad)
+
     def test_adjacent_plain_short_peaks(self):
         row = self.dataset[0].copy()
         batch = self.dataset.collate_fn([row])

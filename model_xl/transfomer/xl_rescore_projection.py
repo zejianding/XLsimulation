@@ -9,6 +9,8 @@ import numpy as np
 import torch
 
 from build_xl_spectrum_dataset import (
+    B_CHANNELS,
+    CHANNEL_CHARGES,
     CLIP_INTENSITY,
     LINKER_MASSES,
     MIN_VALID_MZ,
@@ -16,6 +18,7 @@ from build_xl_spectrum_dataset import (
     PEAK_TOLERANCE,
     RESIDUE_MODS,
     TOKEN_OFFSETS,
+    V3_CHANNEL_NAMES,
     normalize_target_intensity,
 )
 from sequence_token_map import _MZ_EQ_TOL
@@ -25,7 +28,7 @@ from token_table import AA_MASS, H2O, MAX_PEPTIDE_LEN, NUM_TOKENS, PROTON, RESID
 _LOOKUP_BINS_PER_DA = 16
 
 
-def _kernel_source():
+def _kernel_source(num_channels):
     residue_masses = np.zeros(256, dtype=np.float64)
     for residue, mass in AA_MASS.items():
         residue_masses[ord(residue)] = mass
@@ -38,9 +41,10 @@ def _kernel_source():
 
     # At fixed charge, a positive residue offset can reach at most three
     # adjacent cleavage intervals. Both accepted modifications add mass.
-    neighbor_count = int((max(AA_MASS.values()) + _MZ_EQ_TOL * 3) / min(AA_MASS.values()))
+    charges = CHANNEL_CHARGES[:num_channels]
+    neighbor_count = int((max(AA_MASS.values()) + _MZ_EQ_TOL * max(charges)) / min(AA_MASS.values()))
     constants = (
-        f"#define CHANNELS {NUM_CHANNELS}\n"
+        f"#define CHANNELS {num_channels}\n"
         f"#define TOKENS {NUM_TOKENS}\n"
         f"#define MAX_LENGTH {MAX_PEPTIDE_LEN}\n"
         f"#define MAX_NEIGHBORS {neighbor_count}\n"
@@ -54,7 +58,9 @@ def _kernel_source():
         f"#define FULL_TOL {_MZ_EQ_TOL}\n"
         f"#define MIN_MZ {MIN_VALID_MZ}\n"
         + declaration("residue_masses", "double", residue_masses)
-        + declaration("token_offsets", "double", TOKEN_OFFSETS[:, :NUM_CHANNELS].flatten())
+        + declaration("channel_charges", "int", charges)
+        + declaration("b_channels", "int", B_CHANNELS[:num_channels].astype(int))
+        + declaration("token_offsets", "double", TOKEN_OFFSETS[:, :num_channels].flatten())
         + declaration("residue_events", "char", residue_events)
     )
     return constants + r"""
@@ -91,10 +97,10 @@ extern "C" __global__ void build_base(
         const int p = index / (cleavages * CHANNELS);
         const int row = (index / CHANNELS) % cleavages;
         const int chain = first_chain + p;
-        const int z = channel % (CHANNELS / 2) + 1;
+        const int z = channel_charges[channel];
         double value = 0.0;
         if (row < lengths[chain] - 1 && z <= charge) {
-            const bool b = channel < CHANNELS / 2;
+            const bool b = b_channels[channel];
             const bool contains_link = b == (row + 1 >= sites[chain]);
             const double prefix = prefixes[p][row];
             const double mass = b ? prefix : (totals[p] - prefix) + WATER_MASS;
@@ -123,7 +129,7 @@ extern "C" __global__ void project_grid(
     const int row = cell / (TOKENS * CHANNELS);
     const int out = chain * chain_cells + cell;
     const int length = lengths[chain];
-    const int z = channel % (CHANNELS / 2) + 1;
+    const int z = channel_charges[channel];
 
     if (row >= length - 1 || z > charge) {
         grid[out] = 0.0;
@@ -140,7 +146,7 @@ extern "C" __global__ void project_grid(
     if (!valid[out] || !peak_count) return;
 
     if (residue_events[token]) {
-        const int direction = ((offset > 0.0) == (channel < CHANNELS / 2)) ? 1 : -1;
+        const int direction = ((offset > 0.0) == bool(b_channels[channel])) ? 1 : -1;
         bool supported = false;
         #pragma unroll
         for (int distance = 1; distance <= MAX_NEIGHBORS; distance++) {
@@ -178,7 +184,10 @@ class _PeakLookup(NamedTuple):
 class XLProjection:
     """Build the model grid and a full-constrained target on the CUDA device."""
 
-    def __init__(self, device):
+    def __init__(self, device, num_channels=NUM_CHANNELS):
+        if num_channels not in (NUM_CHANNELS, len(V3_CHANNEL_NAMES)):
+            raise ValueError(f"Unsupported XL projection width: {num_channels}")
+        self.num_channels = num_channels
         self.device = torch.device(device)
         if self.device.type != "cuda":
             raise ValueError("Batched XL grid projection requires a CUDA device")
@@ -190,7 +199,7 @@ class XLProjection:
         import cupy
 
         self._cupy = cupy
-        self._module = cupy.RawModule(code=_kernel_source(), options=("--fmad=false",))
+        self._module = cupy.RawModule(code=_kernel_source(num_channels), options=("--fmad=false",))
 
     def prepare_spectrum(self, mz, intensity):
         """Index a single experimental centroided spectrum for interval queries."""
@@ -220,8 +229,8 @@ class XLProjection:
         aa, ox, lengths, sites = (tensor.contiguous() for tensor in (aa, ox, lengths, sites))
         batch_size, _, sequence_width = aa.shape
         cleavages = sequence_width - 1
-        shape = (batch_size, 2, cleavages, NUM_TOKENS, NUM_CHANNELS)
-        base = torch.empty((batch_size, 2, cleavages, NUM_CHANNELS), device=self.device, dtype=torch.float64)
+        shape = (batch_size, 2, cleavages, NUM_TOKENS, self.num_channels)
+        base = torch.empty((batch_size, 2, cleavages, self.num_channels), device=self.device, dtype=torch.float64)
         grid = torch.empty(shape, device=self.device, dtype=torch.float64)
         valid = torch.empty(shape, device=self.device, dtype=torch.bool)
         target = torch.empty(shape, device=self.device, dtype=torch.float32)
@@ -230,7 +239,7 @@ class XLProjection:
 
         cupy = self._cupy
         threads = 128
-        chain_cells = cleavages * NUM_TOKENS * NUM_CHANNELS
+        chain_cells = cleavages * NUM_TOKENS * self.num_channels
         stream = torch.cuda.current_stream(self.device).cuda_stream
         with cupy.cuda.Device(self.device.index), cupy.cuda.ExternalStream(stream):
             as_cupy = cupy.from_dlpack

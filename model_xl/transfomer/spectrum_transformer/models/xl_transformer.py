@@ -40,8 +40,8 @@ class XLSpectrumTransformer(nn.Module):
         sequence_context_dim=DEFAULT_SEQUENCE_CONTEXT_DIM,
     ):
         super().__init__()
-        if (in_channels, out_channels) != (INPUT_CHANNELS, OUTPUT_CHANNELS):
-            raise ValueError("XL requires six input and output fragment channels.")
+        if in_channels != out_channels or in_channels not in (6, 8):
+            raise ValueError("XL requires matching input and output fragment channels (6 or 8).")
         if n_layers < 2:
             raise ValueError("XL requires at least one shared layer and one charge layer.")
 
@@ -150,9 +150,10 @@ class XLSpectrumTransformer(nn.Module):
         cleavage_aa_ids,
         cleavage_scalar_features,
     ):
+        channels = self.input_proj.in_features
         if (x.ndim != 5 or x.shape[1] != 2 or not 1 <= x.shape[2] <= MAX_CLEAVAGE_LEN
-                or x.shape[-2:] != (NUM_TOKENS, INPUT_CHANNELS)):
-            raise ValueError("XL input must have shape (batch, 2, cleavage, 46, 6).")
+                or x.shape[-2:] != (NUM_TOKENS, channels)):
+            raise ValueError(f"XL input must have shape (batch, 2, cleavage, {NUM_TOKENS}, {channels}).")
         if valid_mask.shape != x.shape:
             raise ValueError("XL valid_mask must have the same shape as the input.")
         valid_mask = valid_mask.bool()

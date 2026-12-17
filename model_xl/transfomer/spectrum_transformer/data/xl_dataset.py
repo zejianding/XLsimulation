@@ -38,14 +38,11 @@ AUX_FEATURE_NAMES = ("precursor_charge", "precursor_mz", "rt_seconds")
 MAIN_ANCHOR_THRESHOLD = 0.03
 
 _MAIN_TOKEN = MAIN_TOKEN_IDS[0]
-_BASE_SHAPE = (2, MAX_CLEAVAGE_LEN, len(CHANNEL_NAMES))
-_GRID_SHAPE = (2, MAX_CLEAVAGE_LEN, NUM_TOKENS, len(CHANNEL_NAMES))
-_CHANNEL_CHARGES = np.array([int(name[1:-1]) for name in CHANNEL_NAMES])
-_TOKEN_OFFSETS = np.column_stack([CHARGE_TOKENS[charge] for charge in _CHANNEL_CHARGES])
+V3_CHANNEL_NAMES = (*CHANNEL_NAMES, "B4+", "Y4+")
 _CLEAVAGES = np.arange(1, MAX_CLEAVAGE_LEN + 1)
 
 
-def _record_dtype(widths, input_shape):
+def _record_dtype(widths, input_shape, grid_shape):
     return np.dtype(
         [
             ("group_id", "S64"),
@@ -59,7 +56,7 @@ def _record_dtype(widths, input_shape):
             ("precursor_mz", "<f8"),
             ("rt_seconds", "<f8"),
             ("input_theo_mz", "<f8", input_shape),
-            ("target", "<f4", _GRID_SHAPE),
+            ("target", "<f4", grid_shape),
         ],
         align=True,
     )
@@ -108,12 +105,19 @@ class XLInputCollator:
     """Prepare model inputs and retain the original XL m/z grid for export."""
 
     def __init__(self, metadata, schema_version):
-        if type(schema_version) is not int or schema_version not in (1, 2):
-            raise ValueError(f"Unsupported XL input schema version {schema_version!r}; expected 1 or 2")
+        if type(schema_version) is not int or schema_version not in (1, 2, 3):
+            raise ValueError(f"Unsupported XL input schema version {schema_version!r}; expected 1, 2 or 3")
+        self.channel_names = V3_CHANNEL_NAMES if schema_version == 3 else CHANNEL_NAMES
+        names = metadata.get("channel_names", CHANNEL_NAMES)
+        if not isinstance(names, (list, tuple)) or tuple(names) != self.channel_names:
+            raise ValueError(f"XL schema v{schema_version} requires channel order {self.channel_names}")
+        self._channel_charges = np.array([int(name[1:-1]) for name in self.channel_names])
+        if schema_version == 1:
+            self._token_offsets = np.column_stack([CHARGE_TOKENS[z] for z in self._channel_charges])
         if metadata["train_statistics"].get("aux_order") != list(AUX_FEATURE_NAMES):
             raise ValueError("Unexpected XL auxiliary feature order in train_statistics")
         self.schema_version = schema_version
-        self._mz_mean, self._mz_std = _normalization_stats(metadata, "mz_channels", len(CHANNEL_NAMES))
+        self._mz_mean, self._mz_std = _normalization_stats(metadata, "mz_channels", len(self.channel_names))
         self._aux_mean, self._aux_std = _normalization_stats(metadata, "aux_features", len(AUX_FEATURE_NAMES))
 
     def __call__(self, records):
@@ -123,10 +127,10 @@ class XLInputCollator:
         charges = aux_raw[:, 0].astype(np.int64)
         mz = np.stack([row["input_theo_mz"] for row in records])
         if self.schema_version == 1:
-            mz = mz[:, :, :, None, :] + _TOKEN_OFFSETS
+            mz = mz[:, :, :, None, :] + self._token_offsets
         candidate = (
             (_CLEAVAGES[None, None, :, None, None] < lengths[:, :, None, None, None])
-            & (_CHANNEL_CHARGES[None, None, None, None, :] <= charges[:, None, None, None, None])
+            & (self._channel_charges <= charges[:, None, None, None, None])
             & np.isfinite(mz)
         )
         if self.schema_version == 1:
@@ -170,13 +174,12 @@ class XLSpectrumDataset(Dataset):
         self._records_path = self.dataset_dir / f"{split}.npy"
         self.metadata = json.loads((self.dataset_dir / "meta.json").read_text(encoding="utf-8"))
         self.schema_version = self.metadata.get("schema_version", 1)
-        if type(self.schema_version) is not int or self.schema_version not in (1, 2):
-            raise ValueError(
-                f"Unsupported XL dataset schema version {self.schema_version!r}; "
-                "expected a six-channel v1 or v2 dataset"
-            )
-        input_shape = _BASE_SHAPE if self.schema_version == 1 else _GRID_SHAPE
-        dtype = _record_dtype(self.metadata["string_widths"], input_shape)
+        self._input_collator = XLInputCollator(self.metadata, self.schema_version)
+        self.channel_names = self._input_collator.channel_names
+        num_channels = len(self.channel_names)
+        grid_shape = (2, MAX_CLEAVAGE_LEN, NUM_TOKENS, num_channels)
+        input_shape = (2, MAX_CLEAVAGE_LEN, num_channels) if self.schema_version == 1 else grid_shape
+        dtype = _record_dtype(self.metadata["string_widths"], input_shape, grid_shape)
         expected = {
             "input_representation": "base_raw_mz" if self.schema_version == 1 else "expanded_raw_mz",
             "input_shape": list(input_shape),
@@ -188,12 +191,11 @@ class XLSpectrumDataset(Dataset):
             if self.metadata.get(field, default) != value:
                 raise ValueError(f"Unexpected XL schema v{self.schema_version} metadata field {field!r}")
         if (
-            self.metadata.get("grid_shape") != list(_GRID_SHAPE)
+            self.metadata.get("grid_shape") != list(grid_shape)
             or self.metadata.get("fields") != list(dtype.names)
             or self.metadata.get("record_bytes") != dtype.itemsize
-            or self.metadata.get("channel_names", list(CHANNEL_NAMES)) != list(CHANNEL_NAMES)
         ):
-            raise ValueError("XL dataset metadata does not match the six-channel record layout")
+            raise ValueError(f"XL dataset metadata does not match the schema v{self.schema_version} record layout")
         if (
             self.metadata.get("min_valid_mz") != DEFAULT_MIN_VALID_MZ
             or self.metadata.get("target_normalization") != "sqrt_clip"
@@ -201,8 +203,6 @@ class XLSpectrumDataset(Dataset):
             or self.metadata.get("sequence_constrained") != "full"
         ):
             raise ValueError("XL dataset must use minimum m/z 100 and full-constrained sqrt_clip(50000) targets")
-        self._input_collator = XLInputCollator(self.metadata, self.schema_version)
-
         records = np.load(self._records_path, mmap_mode="r", allow_pickle=False)
         count = self.metadata["splits"][split]["written_groups"]
         if records.dtype != dtype or records.shape != (count,):
@@ -241,7 +241,7 @@ class XLSpectrumDataset(Dataset):
         main_anchor_mask = torch.zeros_like(valid_mask)
         main_anchor_mask[..., main_token, :] = valid_mask[..., main_token, :]
         count = len(records)
-        anchor_shape = (count * 2, MAX_CLEAVAGE_LEN, 1, len(CHANNEL_NAMES))
+        anchor_shape = (count * 2, MAX_CLEAVAGE_LEN, 1, len(self.channel_names))
         main_values = target[..., main_token, :].reshape(anchor_shape)
         main_valid = main_anchor_mask[..., main_token, :].reshape(anchor_shape)
         local_max = build_main_peak_mask(main_values, main_valid)

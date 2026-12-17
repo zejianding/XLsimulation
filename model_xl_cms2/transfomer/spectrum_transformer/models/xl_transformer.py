@@ -57,6 +57,8 @@ class XLSpectrumTransformer(nn.Module):
         if intact_mode and not is_cms2:
             raise ValueError("The intact row requires a cMS2 model")
         self.intact_mode = intact_mode
+        # Only a dedicated CMS2 search instance opts in. This is not a checkpoint parameter.
+        self.search_prediction_only = False
         if intact_token_ids is None:
             intact_token_ids = MAIN_TOKEN_IDS if intact_mode else ()
         self.intact_token_ids = tuple(intact_token_ids)
@@ -230,6 +232,9 @@ class XLSpectrumTransformer(nn.Module):
 
         logits = self.backbone_head(x, self.token_family_index)
         prediction = (self.backbone_gain * F.softplus(logits)).masked_fill(~valid_mask, 0.0)
+        if self.search_prediction_only and not self.training:
+            return {"prediction": prediction}
+
         main_anchor_logits = self.main_anchor_head(x)
         main_anchor_prob = torch.sigmoid(main_anchor_logits).masked_fill(~valid_mask, 0.0)
         return {

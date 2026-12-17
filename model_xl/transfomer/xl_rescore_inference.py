@@ -24,15 +24,19 @@ class XLRescoreInference:
             raise ValueError("The checkpoint is not a Model XL checkpoint")
         metadata = checkpoint["data_metadata"]
         collator = XLInputCollator(metadata, checkpoint["data_schema_version"])
-        if collator.schema_version != 2 or (
+        if collator.schema_version not in (2, 3) or (
             metadata["sequence_constrained"], metadata["target_normalization"], metadata["clip_intensity"]
         ) != ("full", "sqrt_clip", 50000):
-            raise ValueError("Expected the six-channel Model XL full-constrained sqrt_clip(50000) checkpoint")
+            raise ValueError("Expected a schema v2 or v3 Model XL full-constrained sqrt_clip(50000) checkpoint")
 
         model = XLSpectrumTransformer(**checkpoint["model_config"])
+        num_channels = len(collator.channel_names)
+        if model.input_proj.in_features != num_channels:
+            raise ValueError(f"Model channel count does not match schema v{collator.schema_version}: "
+                             f"expected {num_channels}, got {model.input_proj.in_features}")
         model.load_state_dict(checkpoint["model_state_dict"])
         self.model = model.to(self.device).eval()
-        self.projection = XLProjection(self.device)
+        self.projection = XLProjection(self.device, num_channels=num_channels)
         stats = metadata["train_statistics"]
         self._mz_mean = torch.tensor(stats["mz_channels"]["mean"], dtype=torch.float64, device=self.device)
         self._mz_std = torch.tensor(stats["mz_channels"]["std"], dtype=torch.float64, device=self.device)
