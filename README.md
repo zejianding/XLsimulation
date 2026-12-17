@@ -12,6 +12,10 @@
 python -m spectrum_transformer.cli.train_xl --device cuda --dataset-dir /path/to/nms2_4plus --batch-size 8 --epochs 20 --seed 42 --lr 0.0003 --weight-decay 0.0003 --peak-presence --presence-loss-weight 0.45 --peak-ranking-weight 0.1 --selection-metric cosine
 ```
 
+双链平衡消融 V1 在上方命令末尾加 `--chain-cosine-weight 0.5`。该参数取值为 0–1，默认 0 沿用联合谱损失。设为 0.5 时，联合谱和按肽对计算的单链平均各占余弦项的一半，余弦总权重仍为 0.20。无目标信号的链不参与单链平均，双链均空时沿用联合项。保留 `--selection-metric cosine` 可继续按验证集联合余弦选模。
+
+`training_history.csv` 中的 `train_joint_cosine_loss`、`train_chain_cosine_loss` 和 `train_balanced_cosine_loss` 分别记录联合、单链平均和实际混合损失。验证和测试新增 `mean_chain_cosine`、`min_chain_cosine` 及 `lower_energy_chain_cosine`。低能量链按目标格点强度平方和判定，剔除空链和同能量肽对。其 5% 精确率和召回率按格点计算，未合峰。用 `python -m unittest -v test_xl_chain_cosine` 可在 CPU 上检查损失和梯度。
+
 [NMS2PeakPredictor](model_xl/transfomer/nms2_inference.py) 使用 CUDA 和 CuPy，接受 v2 或 v3 权重。输入为按训练顺序排列的双肽 ASCII 编码、甲硫氨酸氧化掩码、链长和从 1 开始的交联位点。每个有效候选返回全部正强度峰的 m/z 和预测强度。
 
 ```python

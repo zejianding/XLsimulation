@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 from spectrum_transformer.config import MAIN_TOKEN_IDS, RESIDUE_EVENT_TOKEN_IDS, SATELLITE_TOKEN_IDS
 
-from .losses import masked_cosine_loss, masked_l1, weighted_masked_l1
+from .losses import masked_l1, weighted_masked_l1
 from .target_processing import build_main_peak_mask
 
 
@@ -23,6 +23,30 @@ XL_LOSS_WEIGHTS = {
     "v20_main_anchor_z23_loss": 0.45,
     "v20_density_gap_penalty": 0.15,
 }
+
+
+def mean_chain_cosine(per_chain, target_energy, joint):
+    """Give each pair equal weight and skip chains with no target signal."""
+    active = target_energy > 0
+    count = active.sum(dim=1)
+    chain = (per_chain * active).sum(dim=1) / count.clamp_min(1)
+    return torch.where(count > 0, chain, joint)
+
+
+def xl_cosine_terms(prediction, target, valid_mask, chain_cosine_weight):
+    """Return joint, per-pair chain mean, and blended cosine losses."""
+    if not 0.0 <= chain_cosine_weight <= 1.0:
+        raise ValueError("chain_cosine_weight must be in [0, 1]")
+    pred = (prediction.float() * valid_mask).flatten(2)
+    truth = (target.float() * valid_mask).flatten(2)
+    joint = F.cosine_similarity(pred.flatten(1), truth.flatten(1), dim=1, eps=1e-8)
+    per_chain = F.cosine_similarity(pred, truth, dim=2, eps=1e-8)
+
+    chain = mean_chain_cosine(per_chain, truth.square().sum(dim=2), joint)
+    joint_loss = 1.0 - joint.mean()
+    chain_loss = 1.0 - chain.mean()
+    blended = (1.0 - chain_cosine_weight) * joint_loss + chain_cosine_weight * chain_loss
+    return joint_loss, chain_loss, blended
 
 
 def _local_peaks(target, valid_mask):
@@ -92,6 +116,7 @@ def xl_compound_loss(
     main_anchor_mask=None,
     empty_peak_weight=0.0,
     peak_ranking_weight=0.0,
+    chain_cosine_weight=0.0,
     peak_presence=False,
     presence_loss_weight=0.45,
     main_anchor_logits=None,
@@ -117,7 +142,9 @@ def xl_compound_loss(
     shared = (charges >= 2)[:, None, None, None, None]
 
     global_l1 = masked_l1(prediction, target, valid_mask)
-    global_cosine = masked_cosine_loss(prediction, target, valid_mask)
+    joint_loss, chain_loss, blended_loss = xl_cosine_terms(
+        prediction, target, valid_mask, chain_cosine_weight,
+    )
 
     main_target = target[..., MAIN_TOKEN_IDS, :]
     main_valid = valid_mask[..., MAIN_TOKEN_IDS, :]
@@ -156,8 +183,12 @@ def xl_compound_loss(
 
     metrics = {
         "v20_backbone_l1": global_l1,
-        "v20_backbone_cosine_loss": global_cosine,
-        "v20_backbone_global_loss": global_l1 + global_cosine,
+        # Preserve the historical joint cosine in the progress bar and train_cosine.
+        "v20_backbone_cosine_loss": joint_loss,
+        "joint_cosine_loss": joint_loss,
+        "chain_cosine_loss": chain_loss,
+        "balanced_cosine_loss": blended_loss,
+        "v20_backbone_global_loss": global_l1 + blended_loss,
         "v20_main_peak_amp_loss": main_peak_amp,
         "v20_family_weighted_loss": family_weighted_recon,
         "v20_main_anchor_z23_loss": shared_anchor,

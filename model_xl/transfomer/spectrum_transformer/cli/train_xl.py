@@ -82,6 +82,7 @@ def _checkpoint(model, optimizer, dataset, args, epoch, metrics):
     loss_config = {"weights": XL_LOSS_WEIGHTS, "shared_main_peak_weight": 1.0,
                    "main_peak_threshold": MAIN_PEAK_THRESHOLD, "short_chain_max_length": SHORT_CHAIN_MAX_LENGTH,
                    "short_chain_scope": "per_chain", "empty_peak_weight": args.empty_peak_weight}
+    loss_config["chain_cosine_weight"] = args.chain_cosine_weight
     if args.peak_ranking_weight:
         loss_config["peak_ranking"] = {"weight": args.peak_ranking_weight, "top_k": PEAK_RANKING_TOP_K,
                                        "margin": PEAK_RANKING_MARGIN, "target_threshold": MAIN_PEAK_THRESHOLD}
@@ -145,6 +146,7 @@ def _backward(model, optimizer, batch, args):
     output = predict_xl_batch(model, batch)
     loss, terms = compute_xl_batch_loss(
         output, batch, empty_peak_weight=args.empty_peak_weight, peak_ranking_weight=args.peak_ranking_weight,
+        chain_cosine_weight=args.chain_cosine_weight,
         peak_presence=getattr(args, "peak_presence", False),
         presence_loss_weight=getattr(args, "presence_loss_weight", 0.45),
     )
@@ -231,6 +233,8 @@ def _smoke(model, optimizer, dataset, args, device):
         "shape": list(expected_shape), "charges": raw_batch["precursor_charge"].tolist(),
         "lengths": raw_batch["lengths"].tolist(), "loss": loss.item(), "loss_terms": terms,
         "gradient_tensors": len(gradients), "peak_cuda_allocated_gib": peak_gib,
+        "chain_cosine_weight": restored["loss"]["chain_cosine_weight"],
+        "post_step_batch_mean_chain_cosine": metrics["mean_chain_cosine"],
         "checkpoint_reload": "passed", "post_step_batch_cosine": metrics["cosine"],
     }
     if getattr(args, "peak_presence", False):
@@ -401,6 +405,7 @@ def _train_steps(model, optimizer, train_data, args, device):
             num_workers=args.num_workers, weight_decay=args.weight_decay, optimizer="AdamW",
             device=str(device), dataset_dir=str(args.dataset_dir.resolve()), model_config=_model_config(train_data),
             loss_weights=XL_LOSS_WEIGHTS, empty_peak_weight=args.empty_peak_weight,
+            chain_cosine_weight=args.chain_cosine_weight,
             peak_ranking_weight=args.peak_ranking_weight,
             peak_presence=getattr(args, "peak_presence", False),
             presence_loss_weight=getattr(args, "presence_loss_weight", 0.45),
@@ -440,7 +445,9 @@ def _train(model, optimizer, train_data, args, device):
     final_epoch_path = best_path
     peak_presence = getattr(args, "peak_presence", False)
     selection_metric = _selection_metric(args)
-    save_final_epoch = bool(args.empty_peak_weight or args.peak_ranking_weight or peak_presence)
+    save_final_epoch = bool(
+        args.empty_peak_weight or args.peak_ranking_weight or args.chain_cosine_weight or peak_presence
+    )
     best = None
     batch_count = len(train_loader)
     total_epoch_seconds = 0.0
@@ -500,6 +507,7 @@ def _train(model, optimizer, train_data, args, device):
         total_epoch_seconds += epoch_seconds
         total_validation_and_save_seconds += epoch_end - validation_start
         history = {"epoch": epoch, "is_best": is_best, "epoch_seconds": epoch_seconds,
+                   "chain_cosine_weight": args.chain_cosine_weight,
                    "train_cosine": 1.0 - train_losses["v20_backbone_cosine_loss"]}
         history.update(_history_fields("train", train_losses))
         history.update(_history_fields("val", validation))
@@ -508,7 +516,8 @@ def _train(model, optimizer, train_data, args, device):
         best_marker = " | best" if is_best else ""
         tqdm.write(f"Epoch {epoch}/{args.epochs} | elapsed {timedelta(seconds=round(epoch_seconds))}"
                    f" | total ETA {timedelta(seconds=round(remaining))}"
-                   f" | val cosine {validation['cosine']:.4f}{best_marker}", file=sys.stderr)
+                   f" | val cosine {validation['cosine']:.4f}{best_marker}"
+                   f" | mean chain cosine {validation['mean_chain_cosine']:.4f}", file=sys.stderr)
 
     del train_loader, val_loader
     checkpoint = torch.load(best_path, map_location="cpu", weights_only=True)
@@ -525,6 +534,7 @@ def _train(model, optimizer, train_data, args, device):
         "best_epoch": checkpoint["epoch"],
         "best_checkpoint": str(best_path.resolve()),
         "selection": checkpoint["selection"],
+        "chain_cosine_weight": checkpoint["loss"]["chain_cosine_weight"],
         "best_val_metrics": checkpoint["validation"],
         "test_metrics": test_metrics,
         "training_log_path": str(logger.log_path.resolve()),
@@ -573,6 +583,9 @@ def main():
                         help="MAE weight for valid zero-target main and satellite cells (default: 0)")
     parser.add_argument("--peak-ranking-weight", type=float, default=0.0,
                         help="weight for ranking true peaks above hard zero-target cells per ion family (default: 0)")
+    parser.add_argument("--chain-cosine-weight", type=float, default=0.0,
+                        help="fraction of the cosine term assigned to the mean of active chains "
+                             "(0: joint only, 0.5: equal blend, 1: per-chain only)")
     parser.add_argument("--peak-presence", action="store_true",
                         help="train the auxiliary head on all valid peaks")
     parser.add_argument("--presence-loss-weight", type=float, default=0.45,
@@ -593,6 +606,8 @@ def main():
         parser.error("--empty-peak-weight must be finite and nonnegative")
     if not isfinite(args.peak_ranking_weight) or args.peak_ranking_weight < 0:
         parser.error("--peak-ranking-weight must be finite and nonnegative")
+    if not 0.0 <= args.chain_cosine_weight <= 1.0:
+        parser.error("--chain-cosine-weight must be in [0, 1]")
     if not isfinite(args.presence_loss_weight) or args.presence_loss_weight <= 0:
         parser.error("--presence-loss-weight must be finite and positive")
     if args.selection_metric == "presence-precision" and not args.peak_presence:

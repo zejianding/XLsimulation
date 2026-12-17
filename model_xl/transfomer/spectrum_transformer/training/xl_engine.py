@@ -7,7 +7,7 @@ from tqdm import tqdm
 
 from spectrum_transformer.config import MAIN_TOKEN_IDS, RESIDUE_EVENT_TOKEN_IDS, SATELLITE_TOKEN_IDS
 from spectrum_transformer.training.engine import PEAK_RECALL_BANDS, _cosine_per_sample, _masked_mae_per_sample
-from spectrum_transformer.training.xl_losses import SHORT_CHAIN_MAX_LENGTH, xl_compound_loss
+from spectrum_transformer.training.xl_losses import SHORT_CHAIN_MAX_LENGTH, mean_chain_cosine, xl_compound_loss
 
 
 _TRAINING_FIELDS = (
@@ -38,7 +38,7 @@ def predict_xl_batch(model, batch):
 
 
 def compute_xl_batch_loss(output, batch, *, empty_peak_weight=0.0, peak_ranking_weight=0.0,
-                          peak_presence=False, presence_loss_weight=0.45):
+                          peak_presence=False, presence_loss_weight=0.45, chain_cosine_weight=0.0):
     return xl_compound_loss(
         output["prediction"], batch["target"], batch["valid_mask"],
         charges=batch["precursor_charge"], lengths=batch["lengths"],
@@ -46,6 +46,7 @@ def compute_xl_batch_loss(output, batch, *, empty_peak_weight=0.0, peak_ranking_
         main_anchor_target=batch["main_anchor_target"], main_anchor_mask=batch["main_anchor_mask"],
         empty_peak_weight=empty_peak_weight,
         peak_ranking_weight=peak_ranking_weight,
+        chain_cosine_weight=chain_cosine_weight,
         peak_presence=peak_presence,
         presence_loss_weight=presence_loss_weight,
         main_anchor_logits=output.get("main_anchor_logits"),
@@ -121,6 +122,33 @@ def _sample_metrics(output, batch, *, peak_presence=False):
     return metrics, band_counts
 
 
+def _chain_diagnostics(prediction, target, valid, joint, per_chain):
+    """Grid diagnostics. The lower-energy chain is defined by the masked target, never the prediction."""
+    pred = (prediction * valid).flatten(2)
+    truth = (target * valid).flatten(2)
+    energy = truth.square().sum(dim=2)
+    pred_energy = pred.square().sum(dim=2)
+    both = (energy > 0).all(dim=1)
+    lower = energy.argmin(dim=1)
+    rows = torch.arange(len(lower), device=lower.device)
+    threshold = (0.05 * pred.amax(dim=(1, 2))).clamp_min(0.01)
+    selected = pred[rows, lower] > threshold[:, None]
+    present = truth[rows, lower] > _DENSITY_THRESHOLD
+    hits = (selected & present).sum(dim=1)
+    share = energy[:, 0] / energy.sum(dim=1).clamp_min(1e-12)
+    pred_share = pred_energy[:, 0] / pred_energy.sum(dim=1).clamp_min(1e-12)
+    return {
+        "mean_chain_cosine": mean_chain_cosine(per_chain, energy, joint),
+        "min_chain_cosine": per_chain.amin(dim=1),
+        "chain_energy_share_mae": (pred_share - share).abs(),
+        "both_chains_active": both,
+        "lower_energy_defined": both & (energy[:, 0] != energy[:, 1]),
+        "lower_energy_chain_cosine": per_chain[rows, lower],
+        "lower_energy_chain_grid_precision_5pct": hits / selected.sum(dim=1).clamp_min(1),
+        "lower_energy_chain_grid_recall_5pct": hits / present.sum(dim=1).clamp_min(1),
+    }
+
+
 def _chain_length_metrics(rows, short, charges, charge_values):
     def summarize(selected):
         if not len(selected):
@@ -154,16 +182,20 @@ def evaluate_xl(model, loader, device, desc=None, *, peak_presence=False):
             batch = prepare_xl_batch(batch, device)
             output = predict_xl_batch(model, batch)
             metrics, band_counts = _sample_metrics(output, batch, peak_presence=peak_presence)
+            chain_pred = output["prediction"].flatten(0, 1)
+            chain_target = batch["target"].flatten(0, 1)
+            chain_valid = batch["valid_mask"].flatten(0, 1)
+            chain_cosine = _cosine_per_sample(chain_pred, chain_target, chain_valid)
+            metrics.update(_chain_diagnostics(
+                output["prediction"], batch["target"], batch["valid_mask"],
+                metrics["cosine"], chain_cosine.reshape(-1, 2),
+            ))
             names = tuple(metrics)
             rows = torch.stack(tuple(metrics.values()), dim=1).cpu()
             charge_batches.append(batch["precursor_charge"].cpu())
             metric_batches.append(rows)
             band_batches.append(band_counts.cpu())
 
-            chain_pred = output["prediction"].flatten(0, 1)
-            chain_target = batch["target"].flatten(0, 1)
-            chain_valid = batch["valid_mask"].flatten(0, 1)
-            chain_cosine = _cosine_per_sample(chain_pred, chain_target, chain_valid)
             chain_mae = _masked_mae_per_sample(chain_pred, chain_target, chain_valid)
             chain_batches.append(torch.stack((chain_cosine, chain_mae), dim=1).cpu())
             short_batches.append((batch["lengths"].flatten() <= SHORT_CHAIN_MAX_LENGTH).cpu())
@@ -184,6 +216,16 @@ def evaluate_xl(model, loader, device, desc=None, *, peak_presence=False):
 
     def summarize(group, bands):
         averages = dict(zip(names, group.mean(dim=0).tolist()))
+        for flag, fields in (
+            ("both_chains_active", ("min_chain_cosine", "chain_energy_share_mae")),
+            ("lower_energy_defined", ("lower_energy_chain_cosine", "lower_energy_chain_grid_precision_5pct",
+                                      "lower_energy_chain_grid_recall_5pct")),
+        ):
+            selected = group[group[:, names.index(flag)].bool()]
+            del averages[flag]
+            averages[flag + "_samples"] = len(selected)
+            for field in fields:
+                averages[field] = selected[:, names.index(field)].mean().item() if len(selected) else None
         del averages["zero_positive"]
         averages["samples"] = len(group)
         averages["zero_positive_samples"] = int(group[:, names.index("zero_positive")].sum())
